@@ -1,7 +1,11 @@
 // modules/permission/permission.service.ts
 import { db } from '@/prisma/db';
 import crypto from 'crypto';
-import { ALL_PERMISSION_CODES, type PermissionCode } from '@/lib/permissions';
+import {
+  ALL_PERMISSION_CODES,
+  PERMISSION_CATALOG,
+  PERMISSION_PACKAGES,
+} from '@/lib/permissions';
 
 export interface UserPermissionDetail {
   userId: string;
@@ -9,11 +13,126 @@ export interface UserPermissionDetail {
   permissions: string[];
 }
 
+const OFFICIAL_CODE_SET = new Set<string>(ALL_PERMISSION_CODES);
+
+const SYSTEM_PACKAGE_CATEGORIES: Record<string, string> = {
+  guru_standar: 'Pengajaran',
+  koordinator_kurikulum: 'Kurikulum',
+  asisten_penilai: 'Asesmen',
+  wali_kelas: 'Kesiswaan',
+  administrator_penuh: 'Administrasi',
+};
+
+let hasSyncedCatalog = false;
+let syncInFlight: Promise<void> | null = null;
+
+async function syncCatalogAndPackagesToDb(): Promise<void> {
+  const existingPerms = await db.orm.public.Permission.all();
+  const existingByCode = new Map(existingPerms.map((p) => [p.code, p]));
+  const now = new Date().toISOString();
+
+  for (const item of PERMISSION_CATALOG) {
+    const existing = existingByCode.get(item.code);
+    if (!existing) {
+      try {
+        await db.orm.public.Permission.create({
+          id: crypto.randomUUID(),
+          code: item.code,
+          name: item.name,
+          category: item.category,
+          description: item.description,
+          createdAt: now,
+        });
+      } catch {
+        // Ignore race condition if another worker inserted concurrently
+      }
+    } else if (
+      existing.name !== item.name ||
+      existing.category !== item.category ||
+      (existing.description ?? '') !== item.description
+    ) {
+      await db.orm.public.Permission.where({ id: existing.id }).update({
+        name: item.name,
+        category: item.category,
+        description: item.description,
+      });
+    }
+  }
+
+  const existingPackages = await db.orm.public.PermissionPackage.all();
+  const pkgById = new Map(existingPackages.map((p) => [p.id, p]));
+  const pkgByName = new Map(existingPackages.map((p) => [p.name, p]));
+
+  for (const pkg of PERMISSION_PACKAGES) {
+    const existingPkg = pkgById.get(pkg.id) || pkgByName.get(pkg.name);
+    const category = SYSTEM_PACKAGE_CATEGORIES[pkg.id] || 'Umum';
+
+    if (!existingPkg) {
+      try {
+        await db.orm.public.PermissionPackage.create({
+          id: pkg.id,
+          name: pkg.name,
+          category,
+          badge: pkg.badge,
+          description: pkg.description,
+          permissions: JSON.stringify(pkg.permissions),
+          isSystem: true,
+          createdAt: now,
+          updatedAt: now,
+        });
+      } catch {
+        // Ignore concurrent insert race
+      }
+    } else if (existingPkg.isSystem) {
+      let currentPerms: string[] = [];
+      try {
+        const parsed = JSON.parse(existingPkg.permissions);
+        if (Array.isArray(parsed)) currentPerms = parsed;
+      } catch {
+        currentPerms = [];
+      }
+      const currentSet = new Set(currentPerms);
+      const missingFromPkg = pkg.permissions.filter((c) => !currentSet.has(c));
+      if (missingFromPkg.length > 0) {
+        const merged = Array.from(new Set([...currentPerms, ...pkg.permissions]));
+        await db.orm.public.PermissionPackage.where({ id: existingPkg.id }).update({
+          permissions: JSON.stringify(merged),
+          updatedAt: now,
+        });
+      }
+    }
+  }
+}
+
 export const permissionService = {
+  /**
+   * Memastikan tabel permission & permissionPackage di DB selalu sinkron dengan PERMISSION_CATALOG.
+   * Mencegah kasus permission baru (seperti GRADEBOOK_CONFIG) hilang di production jika seed belum dijalankan.
+   */
+  async ensureCatalogSynced(force = false): Promise<void> {
+    if (hasSyncedCatalog && !force) return;
+    if (syncInFlight) {
+      await syncInFlight;
+      if (!force) return;
+    }
+
+    syncInFlight = (async () => {
+      try {
+        await syncCatalogAndPackagesToDb();
+        hasSyncedCatalog = true;
+      } finally {
+        syncInFlight = null;
+      }
+    })();
+
+    await syncInFlight;
+  },
+
   /**
    * Mengambil seluruh katalog permission dari database, dikelompokkan berdasarkan kategori.
    */
   async getPermissionsCatalog() {
+    await this.ensureCatalogSynced();
     const permissions = await db.orm.public.Permission.all();
     return permissions.sort((a, b) => a.category.localeCompare(b.category) || a.code.localeCompare(b.code));
   },
@@ -22,6 +141,7 @@ export const permissionService = {
    * Mengambil kode permission aktif milik user tertentu.
    */
   async getUserPermissions(userId: string): Promise<string[]> {
+    await this.ensureCatalogSynced();
     const user = await db.orm.public.User.where({ id: userId }).first();
     if (!user) {
       throw new Error('Pengguna tidak ditemukan.');
@@ -48,13 +168,32 @@ export const permissionService = {
    * Memperbarui daftar hak akses (permissions) untuk seorang pengguna.
    */
   async updateUserPermissions(userId: string, requestedCodes: string[]): Promise<string[]> {
+    await this.ensureCatalogSynced();
     const user = await db.orm.public.User.where({ id: userId }).first();
     if (!user) {
       throw new Error('Pengguna tidak ditemukan.');
     }
 
-    const allPerms = await db.orm.public.Permission.all();
-    const permCodeToId = new Map(allPerms.map((p) => [p.code, p.id]));
+    const uniqueRequestedCodes = Array.from(new Set(requestedCodes));
+
+    let allPerms = await db.orm.public.Permission.all();
+    let permCodeToId = new Map(allPerms.map((p) => [p.code, p.id]));
+
+    const missingOfficial = uniqueRequestedCodes.filter(
+      (code) => OFFICIAL_CODE_SET.has(code) && !permCodeToId.has(code)
+    );
+    if (missingOfficial.length > 0) {
+      await this.ensureCatalogSynced(true);
+      allPerms = await db.orm.public.Permission.all();
+      permCodeToId = new Map(allPerms.map((p) => [p.code, p.id]));
+
+      const stillMissing = missingOfficial.filter((code) => !permCodeToId.has(code));
+      if (stillMissing.length > 0) {
+        throw new Error(
+          `Permission resmi berikut gagal disinkronkan ke database: ${stillMissing.join(', ')}`
+        );
+      }
+    }
 
     // Hapus seluruh permission lama untuk user ini
     const existing = await db.orm.public.UserPermission.where({ userId }).all();
@@ -64,7 +203,7 @@ export const permissionService = {
 
     // Insert permission baru yang valid
     const validCodes: string[] = [];
-    for (const code of requestedCodes) {
+    for (const code of uniqueRequestedCodes) {
       const permId = permCodeToId.get(code);
       if (permId) {
         await db.orm.public.UserPermission.create({
@@ -84,6 +223,7 @@ export const permissionService = {
    * Mengambil seluruh pengguna guru & admin beserta daftar permission aktif masing-masing.
    */
   async getUsersWithPermissions() {
+    await this.ensureCatalogSynced();
     const users = await db.orm.public.User.all();
     const targetUsers = users.filter((u) => u.role !== 'MURID');
     const allUserPerms = await db.orm.public.UserPermission.all();
@@ -122,6 +262,7 @@ export const permissionService = {
    * Mengambil seluruh paket preset permission dari database.
    */
   async getAllPackages() {
+    await this.ensureCatalogSynced();
     const rawPackages = await db.orm.public.PermissionPackage.all();
     return rawPackages
       .map((pkg) => {

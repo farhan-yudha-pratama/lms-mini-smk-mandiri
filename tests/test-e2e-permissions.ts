@@ -33,11 +33,14 @@ async function runE2ETests() {
   // -------------------------------------------------------------
   console.log('--- USER JOURNEY 1: Superadmin Membuka Halaman Manajemen Permission ---');
 
+  const expectedCount = ALL_PERMISSION_CODES.length;
   const catalog = await permissionService.getPermissionsCatalog();
+  const catalogCodes = new Set(catalog.map((p: any) => p.code));
+  const missingCatalogCodes = ALL_PERMISSION_CODES.filter((c) => !catalogCodes.has(c));
   assert(
-    '1.1 Superadmin berhasil memuat katalog lengkap 74 permission dari database',
-    Array.isArray(catalog) && catalog.length === 74,
-    `Jumlah izin dalam DB: ${catalog.length}`
+    `1.1 Superadmin berhasil memuat seluruh ${expectedCount} permission resmi dari database`,
+    Array.isArray(catalog) && missingCatalogCodes.length === 0,
+    `Kurang di DB: ${missingCatalogCodes.join(', ')}`
   );
 
   const usersList = await permissionService.getUsersWithPermissions();
@@ -49,8 +52,8 @@ async function runE2ETests() {
 
   const superadminUser = usersList.find((u) => u.role === 'SUPERADMIN');
   assert(
-    '1.3 Pengguna dengan role SUPERADMIN otomatis mendapatkan status Wildcard (74 izin)',
-    superadminUser !== undefined && superadminUser.permissions.length === 74
+    `1.3 Pengguna dengan role SUPERADMIN otomatis mendapatkan status Wildcard (${expectedCount} izin)`,
+    superadminUser !== undefined && superadminUser.permissions.length === expectedCount
   );
 
   const teacherUser = usersList.find((u) => u.role === 'GURU');
@@ -267,6 +270,35 @@ async function runE2ETests() {
 
     const recheckEmpty = await permissionService.getUserPermissions(teacherUser.id);
     assert('6.4 Tabel UserPermission untuk user target bersih (0 record)', recheckEmpty.length === 0);
+
+    // 6.5 Pastikan SEMUA permission resmi (termasuk GRADEBOOK_CONFIG) dapat di-assign dan bertahan saat di-query ulang
+    const allAssigned = await permissionService.updateUserPermissions(
+      teacherUser.id,
+      [...ALL_PERMISSION_CODES]
+    );
+    const allFetched = await permissionService.getUserPermissions(teacherUser.id);
+    const allFetchedSet = new Set(allFetched);
+    const missingAfterAssign = ALL_PERMISSION_CODES.filter((code) => !allFetchedSet.has(code));
+    assert(
+      `6.5 Seluruh ${ALL_PERMISSION_CODES.length} permission termasuk GRADEBOOK_CONFIG tersimpan permanen di DB`,
+      allAssigned.length === ALL_PERMISSION_CODES.length && missingAfterAssign.length === 0,
+      `Hilang: ${missingAfterAssign.join(', ')}`
+    );
+
+    // 6.6 Simulasi kasus production: hapus GRADEBOOK_CONFIG dari tabel Permission lalu assign lagi -> harus auto-sync & tersimpan
+    await db.orm.public.UserPermission.where({ userId: teacherUser.id }).delete();
+    await db.orm.public.Permission.where({ code: 'GRADEBOOK_CONFIG' }).delete();
+    const afterMissingAssign = await permissionService.updateUserPermissions(
+      teacherUser.id,
+      ['GRADEBOOK_VIEW', 'GRADEBOOK_CONFIG']
+    );
+    const afterMissingFetch = await permissionService.getUserPermissions(teacherUser.id);
+    assert(
+      '6.6 Auto-sync production gap: GRADEBOOK_CONFIG yang hilang di DB otomatis dibuat & tersimpan ke user',
+      afterMissingAssign.includes('GRADEBOOK_CONFIG') &&
+        afterMissingFetch.includes('GRADEBOOK_CONFIG') &&
+        afterMissingFetch.includes('GRADEBOOK_VIEW')
+    );
 
   } finally {
     // -------------------------------------------------------------

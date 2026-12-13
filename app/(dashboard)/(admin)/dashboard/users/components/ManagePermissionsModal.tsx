@@ -118,12 +118,26 @@ export default function ManagePermissionsModal({
     setSuccessMessage(null);
 
     try {
+      const requestedCodes = Array.from(selectedPermissions);
       const res = await updateUserPermissionsAction({
         userId: user.id,
-        permissionCodes: Array.from(selectedPermissions),
+        permissionCodes: requestedCodes,
       });
 
       if (res.success) {
+        const savedCodes = res.data?.permissions ?? [];
+        const savedSet = new Set(savedCodes);
+        const unpersisted = requestedCodes.filter((code) => !savedSet.has(code));
+
+        if (unpersisted.length > 0) {
+          setSelectedPermissions(savedSet);
+          setErrorMessage(
+            `Sebagian hak akses gagal tersimpan ke database (${unpersisted.join(', ')}). Silakan coba lagi atau periksa sinkronisasi katalog.`
+          );
+          return;
+        }
+
+        setSelectedPermissions(savedSet);
         setSuccessMessage(res.message);
         setTimeout(() => {
           if (onSuccess) onSuccess();
@@ -314,7 +328,7 @@ export default function ManagePermissionsModal({
               <button
                 type="button"
                 onClick={handleSave}
-                disabled={isSaving || isLoading}
+                disabled={isSaving || isLoading || Boolean(successMessage)}
                 className="px-5 py-2 text-xs font-bold text-white bg-blue-600 hover:bg-blue-700 disabled:opacity-50 rounded-xl transition-all shadow-sm flex items-center gap-2"
               >
                 {isSaving ? (

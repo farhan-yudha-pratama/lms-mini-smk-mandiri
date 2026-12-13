@@ -107,7 +107,8 @@ export async function updateUserPermissionsAction(
     // 3. Revalidate Admin Pages
     revalidatePath('/dashboard/users');
     revalidatePath('/dashboard/permissions');
-    revalidatePath('/dashboard');
+    revalidatePath('/dashboard/gradebook');
+    revalidatePath('/dashboard', 'layout');
 
     return {
       success: true,

@@ -35,9 +35,9 @@ async function runUnitTests() {
   console.log('--- 1. Katalog & Integritas Kategori Permission ---');
 
   assert(
-    '1.1 Total izin operasional tepat 74 item (Granular CRUD + Modul)',
-    PERMISSION_CATALOG.length === 74,
-    `Diharapkan 74 izin, ditemukan: ${PERMISSION_CATALOG.length}`
+    '1.1 Total izin operasional tepat 75 item (Granular CRUD + Modul)',
+    PERMISSION_CATALOG.length === 75,
+    `Diharapkan 75 izin, ditemukan: ${PERMISSION_CATALOG.length}`
   );
 
   assert(
@@ -125,8 +125,8 @@ async function runUnitTests() {
 
   const fullAdminPkg = PERMISSION_PACKAGES.find((p) => p.id === 'administrator_penuh');
   assert(
-    '2.4 Paket Administrator Penuh memuat seluruh 74 izin',
-    fullAdminPkg !== undefined && fullAdminPkg.permissions.length === 74
+    '2.4 Paket Administrator Penuh memuat seluruh 75 izin',
+    fullAdminPkg !== undefined && fullAdminPkg.permissions.length === ALL_PERMISSION_CODES.length
   );
 
   const guruStandarPkg = PERMISSION_PACKAGES.find((p) => p.id === 'guru_standar');
